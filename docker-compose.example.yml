@@ -1,0 +1,30 @@
+services:
+  agy-acp-gateway:
+    build:
+      context: .
+      args:
+        HOST_UID: "1001"
+        HOST_GID: "1001"
+    container_name: agy-acp-gateway
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      PORT: "8787"
+      API_TOKEN: "${API_TOKEN}"
+      WORKSPACE_ROOT: "/srv/agy-api-workspace"
+      TIMEOUT_MS: "300000"
+      PERMISSION_POLICY: "reject"
+      AGY_ACP_EXTRA_ARGS: ""
+      GEMINI_FORCE_FILE_STORAGE: "true"
+      TZ: "UTC"
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true"
+    volumes:
+      - ~/.gemini:/home/node/.gemini
+      - /srv/agy-api-workspace:/srv/agy-api-workspace:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/agy-acp-gateway", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

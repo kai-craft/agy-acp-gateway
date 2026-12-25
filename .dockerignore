@@ -1,0 +1,6 @@
+.env
+.env.*
+target/
+server.mjs
+Dockerfile.node.bak
+docker-compose.node.bak
