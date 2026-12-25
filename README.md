@@ -7,10 +7,16 @@ Lightweight **Rust** HTTP/SSE gateway wrapping a persistent `agy acp` (Antigravi
 - **Persistent ACP subprocess**: pre-warmed on startup with automatic cleanup and restart on exit.
 - **HTTP & SSE API**:
   - `GET /health` — liveness & ACP readiness (public)
-  - `GET /options` — list available models, thought levels, and modes (Bearer auth)
-  - `POST /ask` — run a prompt (non-streaming JSON or `stream: true` SSE with disconnect cancellation)
+  - `GET /profiles` — list pool profiles and online status (Bearer auth)
+  - `POST /profiles/reload` — hot-reload profiles and newer token files from `PROFILES_DIR` (Bearer auth)
+  - `GET /options?profile=<name>` — list available models, thought levels, and modes (Bearer auth)
+  - `POST /ask` — run a prompt (optional `profile`, non-streaming JSON or `stream: true` SSE with disconnect cancellation)
   - `POST /sessions/{id}/cancel` — cancel an active turn
   - `DELETE /sessions/{id}` — close a session
+- **Multi-profile shared-session pool (optional)**:
+  - Set `PROFILES_DIR` to keep multiple Google/AGY accounts online simultaneously with isolated per-profile tokens and `conversation_summaries.db`, while sharing `conversations/`, `brain/`, `annotations/`, `settings.json`, `scratch/`, and `GEMINI.md` via symlinks.
+  - A global per-`sessionId` mutex serializes cross-account access and automatically evicts stale in-memory session state on handoff so you can relay the same `sessionId` across profiles (e.g. `A -> B -> A`) without restarting.
+  - No automatic account switching — explicitly pick `"profile": "<name>"` or omit it to use the default profile (`.current`).
 - **Security**: constant-time Bearer token check, workspace `cwd` canonicalization against path traversal, configurable permission policy (`reject` / `allow`), 5 MiB request body limit.
 - **Built-in healthcheck**: `/usr/local/bin/agy-acp-gateway --healthcheck`.
 
@@ -34,3 +40,9 @@ docker compose up -d --build
 | `PERMISSION_POLICY` | `reject` | Auto-handle `session/request_permission` (`reject` or `allow`) |
 | `AGY_ACP_EXTRA_ARGS` | `""` | Extra CLI arguments passed to `agy acp` |
 | `AGY_BIN` | `agy` | Path to the `agy` binary |
+| `PROFILES_DIR` | `""` | Enable pool mode by pointing to a directory of profile snapshots (with optional `.current`) |
+| `POOL_ROOT` | `/home/node/.agy-pool` | Runtime per-profile `HOME` directory |
+| `SHARED_GEMINI_DIR` | `/home/node/.gemini` | Shared `.gemini` directory symlinked into every profile |
+| `DEFAULT_PROFILE` | `.current` | Default profile name when `profile` is omitted |
+| `PREWARM_ALL` | `true` | Pre-warm all pool profiles with valid tokens on startup |
+| `SHARED_SESSIONS` | `true` | Share `conversations/`/`brain/`/`annotations/`/`scratch/` across profiles (`false` for isolated per-profile sessions, returning HTTP 409 on cross-profile reuse) |

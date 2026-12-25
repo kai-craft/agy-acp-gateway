@@ -48,6 +48,8 @@ pub struct Config {
     pub permission_policy: String,
     pub agy_bin: String,
     pub extra_args: Vec<String>,
+    pub home_override: Option<PathBuf>,
+    pub label: String,
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -468,7 +470,8 @@ impl AcpClient {
         let mut args = vec!["acp".to_string()];
         args.extend(self.cfg.extra_args.clone());
         tracing::info!(
-            "[acp] Spawning: {} {} (cwd={})",
+            "[acp:{}] Spawning: {} {} (cwd={})",
+            self.cfg.label,
             self.cfg.agy_bin,
             args.join(" "),
             self.cfg.workspace_root.display()
@@ -480,6 +483,9 @@ impl AcpClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(ref h) = self.cfg.home_override {
+            cmd.env("HOME", h);
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| AppError::new(500, format!("Failed to spawn {}: {e}", self.cfg.agy_bin)))?;
@@ -562,7 +568,10 @@ impl AcpClient {
                 inner.ready = true;
             }
         }
-        tracing::info!("[acp] Initialized: {name} v{ver} (protocolVersion={proto})");
+        tracing::info!(
+            "[acp:{}] Initialized: {name} v{ver} (protocolVersion={proto})",
+            self.cfg.label
+        );
         Ok(())
     }
 
@@ -1188,6 +1197,43 @@ impl AcpClient {
         }
         self.send_notification("session/cancel", json!({"sessionId": session_id}))
             .await
+    }
+
+    /// Restart this client's subprocess so any stale in-memory session cache is dropped.
+    pub async fn restart(self: &Arc<Self>) -> Result<(), AppError> {
+        let _init_guard = self.init_lock.lock().await;
+        self.start_and_initialize().await
+    }
+
+    pub async fn active_turns_count(&self) -> usize {
+        self.inner.lock().await.active_turns.len()
+    }
+
+    /// Close and drop a session from this client's memory so the next resume
+    /// re-reads fresh state from the shared conversations directory.
+    pub async fn evict_session(self: &Arc<Self>, session_id: &str) {
+        let should_close = {
+            let inner = self.inner.lock().await;
+            inner.ready && inner.sessions.contains_key(session_id)
+        };
+        if !should_close {
+            return;
+        }
+        let has_turn = self
+            .inner
+            .lock()
+            .await
+            .active_turns
+            .contains_key(session_id);
+        if has_turn {
+            self.cancel_session(session_id).await;
+        }
+        let _ = self
+            .send_request("session/close", json!({"sessionId": session_id}), 10_000, false)
+            .await;
+        let mut inner = self.inner.lock().await;
+        inner.sessions.remove(session_id);
+        inner.active_turns.remove(session_id);
     }
 
     pub async fn close_session(self: &Arc<Self>, session_id: &str) {

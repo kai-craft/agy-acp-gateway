@@ -1,4 +1,5 @@
 mod acp;
+mod pool;
 
 use std::convert::Infallible;
 use std::io::{Read, Write};
@@ -7,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -19,7 +20,8 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt;
 
-use acp::{AcpClient, AppError, Config};
+use acp::{AppError, Config};
+use pool::PoolManager;
 
 const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
 
@@ -134,15 +136,41 @@ fn run_healthcheck(port: u16) -> i32 {
     }
 }
 
-async fn health(State(acp): State<Arc<AcpClient>>) -> impl IntoResponse {
-    Json(acp.get_status().await)
+#[derive(Deserialize)]
+struct ProfileQuery {
+    profile: Option<String>,
 }
 
-async fn options(State(acp): State<Arc<AcpClient>>, headers: HeaderMap) -> Response {
-    if !is_authorized(&headers, &acp.cfg.api_token) {
+async fn health(State(pool): State<Arc<PoolManager>>) -> impl IntoResponse {
+    Json(pool.get_health().await)
+}
+
+async fn list_profiles(State(pool): State<Arc<PoolManager>>, headers: HeaderMap) -> Response {
+    if !is_authorized(&headers, &pool.base_cfg.api_token) {
         return unauthorized();
     }
-    match acp.get_options().await {
+    Json(pool.list_profiles().await).into_response()
+}
+
+async fn reload_profiles(State(pool): State<Arc<PoolManager>>, headers: HeaderMap) -> Response {
+    if !is_authorized(&headers, &pool.base_cfg.api_token) {
+        return unauthorized();
+    }
+    match pool.reload_profiles().await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn options(
+    State(pool): State<Arc<PoolManager>>,
+    headers: HeaderMap,
+    Query(q): Query<ProfileQuery>,
+) -> Response {
+    if !is_authorized(&headers, &pool.base_cfg.api_token) {
+        return unauthorized();
+    }
+    match pool.get_options(q.profile.as_deref()).await {
         Ok(val) => Json(val).into_response(),
         Err(e) => err_response(e),
     }
@@ -153,6 +181,7 @@ struct AskBody {
     prompt: Value,
     #[serde(rename = "sessionId")]
     session_id: Option<Value>,
+    profile: Option<String>,
     cwd: Option<String>,
     model: Option<String>,
     effort: Option<String>,
@@ -164,11 +193,11 @@ struct AskBody {
 }
 
 async fn ask(
-    State(acp): State<Arc<AcpClient>>,
+    State(pool): State<Arc<PoolManager>>,
     headers: HeaderMap,
     Json(body): Json<AskBody>,
 ) -> Response {
-    if !is_authorized(&headers, &acp.cfg.api_token) {
+    if !is_authorized(&headers, &pool.base_cfg.api_token) {
         return unauthorized();
     }
     let Some(prompt) = body.prompt.as_str().filter(|s| !s.trim().is_empty()) else {
@@ -195,13 +224,15 @@ async fn ask(
     if body.stream {
         let (tx, rx) = mpsc::unbounded_channel::<(String, Value)>();
         let prompt_s = prompt.to_string();
-        let acp_c = acp.clone();
+        let pool_c = pool.clone();
         let sid_watch = session_id.clone();
+        let prof_watch = body.profile.clone();
         let tx_drop = tx.clone();
         tokio::spawn(async move {
-            let ask_fut = acp_c.ask(
+            let ask_fut = pool_c.ask(
                 prompt_s,
                 session_id,
+                body.profile,
                 body.cwd,
                 body.model,
                 body.effort,
@@ -214,7 +245,7 @@ async fn ask(
                 r = &mut ask_fut => r,
                 _ = tx_drop.closed() => {
                     if let Some(ref sid) = sid_watch {
-                        acp_c.cancel_session(sid).await;
+                        pool_c.cancel_session(sid, prof_watch.as_deref()).await;
                     }
                     return;
                 }
@@ -246,10 +277,11 @@ async fn ask(
         return resp;
     }
 
-    match acp
+    match pool
         .ask(
             prompt.to_string(),
             session_id,
+            body.profile,
             body.cwd,
             body.model,
             body.effort,
@@ -265,11 +297,12 @@ async fn ask(
 }
 
 async fn cancel_session(
-    State(acp): State<Arc<AcpClient>>,
+    State(pool): State<Arc<PoolManager>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    Query(q): Query<ProfileQuery>,
 ) -> Response {
-    if !is_authorized(&headers, &acp.cfg.api_token) {
+    if !is_authorized(&headers, &pool.base_cfg.api_token) {
         return unauthorized();
     }
     if id.is_empty() {
@@ -279,16 +312,17 @@ async fn cancel_session(
         )
             .into_response();
     }
-    let cancelled = acp.cancel_session(&id).await;
+    let cancelled = pool.cancel_session(&id, q.profile.as_deref()).await;
     Json(json!({"ok": true, "sessionId": id, "cancelled": cancelled})).into_response()
 }
 
 async fn close_session(
-    State(acp): State<Arc<AcpClient>>,
+    State(pool): State<Arc<PoolManager>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    Query(q): Query<ProfileQuery>,
 ) -> Response {
-    if !is_authorized(&headers, &acp.cfg.api_token) {
+    if !is_authorized(&headers, &pool.base_cfg.api_token) {
         return unauthorized();
     }
     if id.is_empty() {
@@ -298,7 +332,7 @@ async fn close_session(
         )
             .into_response();
     }
-    acp.close_session(&id).await;
+    pool.close_session(&id, q.profile.as_deref()).await;
     Json(json!({"ok": true, "sessionId": id, "closed": true})).into_response()
 }
 
@@ -341,50 +375,83 @@ async fn main() {
         PathBuf::from(&workspace_raw)
     });
 
-    let cfg = Config {
+    let base_cfg = Config {
         port,
         host: std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string()),
         api_token,
-        workspace_root,
+        workspace_root: workspace_root.clone(),
         timeout_ms: std::env::var("TIMEOUT_MS")
             .ok()
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(300_000),
-        permission_policy: policy,
+        permission_policy: policy.clone(),
         agy_bin: std::env::var("AGY_BIN").unwrap_or_else(|_| "agy".to_string()),
         extra_args: parse_args(&std::env::var("AGY_ACP_EXTRA_ARGS").unwrap_or_default()),
+        home_override: None,
+        label: "default".to_string(),
     };
 
-    let acp = AcpClient::new(cfg.clone());
-    let bind_addr = format!("{}:{}", cfg.host, cfg.port);
+    let profiles_dir = std::env::var("PROFILES_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let pool_root = PathBuf::from(
+        std::env::var("POOL_ROOT").unwrap_or_else(|_| "/home/node/.agy-pool".to_string()),
+    );
+    let shared_gemini_dir = PathBuf::from(
+        std::env::var("SHARED_GEMINI_DIR").unwrap_or_else(|_| "/home/node/.gemini".to_string()),
+    );
+    let explicit_default = std::env::var("DEFAULT_PROFILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let prewarm_all = std::env::var("PREWARM_ALL")
+        .map(|v| !matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or(true);
+    let shared_sessions = std::env::var("SHARED_SESSIONS")
+        .map(|v| !matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or(true);
+
+    let pool = PoolManager::new(
+        base_cfg.clone(),
+        profiles_dir.clone(),
+        pool_root,
+        shared_gemini_dir,
+        explicit_default,
+        prewarm_all,
+        shared_sessions,
+    );
+    let bind_addr = format!("{}:{}", base_cfg.host, base_cfg.port);
 
     let app = Router::new()
         .route("/health", get(health))
+        .route("/profiles", get(list_profiles))
+        .route("/profiles/reload", post(reload_profiles))
         .route("/options", get(options))
         .route("/ask", post(ask))
         .route("/sessions/{id}/cancel", post(cancel_session))
         .route("/sessions/{id}", delete(close_session))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .with_state(acp.clone());
+        .with_state(pool.clone());
 
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
         .expect("Failed to bind listener");
     tracing::info!(
-        "[gateway] Listening on http://{bind_addr} (workspace={}, policy={})",
-        cfg.workspace_root.display(),
-        cfg.permission_policy
+        "[gateway] Listening on http://{bind_addr} (mode={}, sharedSessions={}, workspace={}, policy={})",
+        if pool.is_pool_mode() { "pool" } else { "single" },
+        shared_sessions,
+        workspace_root.display(),
+        policy
     );
 
-    // Pre-warm the persistent agy acp subprocess on startup
-    let acp_warm = acp.clone();
+    let pool_warm = pool.clone();
     tokio::spawn(async move {
-        if let Err(e) = acp_warm.ensure_ready().await {
-            tracing::error!("[acp] Initial startup failed (will retry on request): {}", e.message);
-        }
+        pool_warm.prewarm().await;
     });
 
-    let acp_down = acp.clone();
+    let pool_down = pool.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let ctrl_c = async {
@@ -405,7 +472,7 @@ async fn main() {
                 _ = terminate => {},
             }
             tracing::info!("[gateway] Shutting down...");
-            acp_down.shutdown().await;
+            pool_down.shutdown().await;
         })
         .await
         .expect("Server error");

@@ -19,12 +19,24 @@ services:
       GEMINI_FORCE_FILE_STORAGE: "true"
       TZ: "UTC"
       AGY_CLI_DISABLE_AUTO_UPDATE: "true"
+      # Optional: enable multi-profile shared-session pool
+      # PROFILES_DIR: "/home/node/.agy-profiles"
+      # POOL_ROOT: "/home/node/.agy-pool"
+      # SHARED_GEMINI_DIR: "/home/node/.gemini"
+      # DEFAULT_PROFILE: ""
+      # PREWARM_ALL: "true"
+      # SHARED_SESSIONS: "true"  # set "false" for isolated per-profile conversations
     volumes:
       - ~/.gemini:/home/node/.gemini
+      # - ~/.agy-profiles:/home/node/.agy-profiles:ro
+      # - agy_pool_state:/home/node/.agy-pool
       - /srv/agy-api-workspace:/srv/agy-api-workspace:ro
     healthcheck:
       test: ["CMD", "/usr/local/bin/agy-acp-gateway", "--healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 10s
+      start_period: 15s
+
+# volumes:
+#   agy_pool_state:

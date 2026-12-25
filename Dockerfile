@@ -22,7 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Keep UID/GID 1001 and HOME=/home/node to match existing bind mounts seamlessly
 RUN groupadd -o -g "${HOST_GID}" node \
     && useradd -o -u "${HOST_UID}" -g "${HOST_GID}" -d /home/node -m -s /bin/bash node \
-    && mkdir -p /app /home/node/.local/bin /home/node/.gemini \
+    && mkdir -p /app /home/node/.local/bin /home/node/.gemini /home/node/.agy-pool \
     && chown -R "${HOST_UID}:${HOST_GID}" /app /home/node
 
 USER node
