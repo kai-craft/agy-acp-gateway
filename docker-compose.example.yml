@@ -26,6 +26,7 @@ services:
       # DEFAULT_PROFILE: ""
       # PREWARM_ALL: "true"
       # SHARED_SESSIONS: "true"  # set "false" for isolated per-profile conversations
+      # PROCESS_PER_SESSION: "true"  # defaults to true in shared-session pool mode
     volumes:
       - ~/.gemini:/home/node/.gemini
       # - ~/.agy-profiles:/home/node/.agy-profiles:ro

@@ -375,22 +375,6 @@ async fn main() {
         PathBuf::from(&workspace_raw)
     });
 
-    let base_cfg = Config {
-        port,
-        host: std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string()),
-        api_token,
-        workspace_root: workspace_root.clone(),
-        timeout_ms: std::env::var("TIMEOUT_MS")
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(300_000),
-        permission_policy: policy.clone(),
-        agy_bin: std::env::var("AGY_BIN").unwrap_or_else(|_| "agy".to_string()),
-        extra_args: parse_args(&std::env::var("AGY_ACP_EXTRA_ARGS").unwrap_or_default()),
-        home_override: None,
-        label: "default".to_string(),
-    };
-
     let profiles_dir = std::env::var("PROFILES_DIR")
         .ok()
         .map(|s| s.trim().to_string())
@@ -412,6 +396,49 @@ async fn main() {
     let shared_sessions = std::env::var("SHARED_SESSIONS")
         .map(|v| !matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "no"))
         .unwrap_or(true);
+    let extra_args = parse_args(&std::env::var("AGY_ACP_EXTRA_ARGS").unwrap_or_default());
+    let has_extra_pps = extra_args.iter().any(|a| a == "--process-per-session");
+    let default_pps = profiles_dir.is_some() && shared_sessions;
+    let process_per_session = match std::env::var("PROCESS_PER_SESSION")
+        .ok()
+        .map(|v| v.trim().to_lowercase())
+        .as_deref()
+    {
+        Some("1" | "true" | "yes") => true,
+        Some("0" | "false" | "no") => {
+            if has_extra_pps {
+                tracing::warn!(
+                    "[warn] PROCESS_PER_SESSION=false ignored because AGY_ACP_EXTRA_ARGS contains --process-per-session"
+                );
+                true
+            } else {
+                false
+            }
+        }
+        _ => default_pps || has_extra_pps,
+    };
+    if profiles_dir.is_some() && shared_sessions && !process_per_session {
+        tracing::warn!(
+            "[warn] PROCESS_PER_SESSION=false with SHARED_SESSIONS=true: A->B->A session handoff may read stale in-memory session state without subprocess isolation"
+        );
+    }
+
+    let base_cfg = Config {
+        port,
+        host: std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string()),
+        api_token,
+        workspace_root: workspace_root.clone(),
+        timeout_ms: std::env::var("TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(300_000),
+        permission_policy: policy.clone(),
+        agy_bin: std::env::var("AGY_BIN").unwrap_or_else(|_| "agy".to_string()),
+        process_per_session,
+        extra_args,
+        home_override: None,
+        label: "default".to_string(),
+    };
 
     let pool = PoolManager::new(
         base_cfg.clone(),
@@ -439,9 +466,10 @@ async fn main() {
         .await
         .expect("Failed to bind listener");
     tracing::info!(
-        "[gateway] Listening on http://{bind_addr} (mode={}, sharedSessions={}, workspace={}, policy={})",
+        "[gateway] Listening on http://{bind_addr} (mode={}, sharedSessions={}, processPerSession={}, workspace={}, policy={})",
         if pool.is_pool_mode() { "pool" } else { "single" },
         shared_sessions,
+        process_per_session,
         workspace_root.display(),
         policy
     );

@@ -47,6 +47,7 @@ pub struct Config {
     pub timeout_ms: u64,
     pub permission_policy: String,
     pub agy_bin: String,
+    pub process_per_session: bool,
     pub extra_args: Vec<String>,
     pub home_override: Option<PathBuf>,
     pub label: String,
@@ -468,6 +469,11 @@ impl AcpClient {
         self.cleanup_state("Restarting ACP process", None).await;
 
         let mut args = vec!["acp".to_string()];
+        if self.cfg.process_per_session
+            && !self.cfg.extra_args.iter().any(|a| a == "--process-per-session")
+        {
+            args.push("--process-per-session".to_string());
+        }
         args.extend(self.cfg.extra_args.clone());
         tracing::info!(
             "[acp:{}] Spawning: {} {} (cwd={})",
@@ -1199,55 +1205,71 @@ impl AcpClient {
             .await
     }
 
-    /// Restart this client's subprocess so any stale in-memory session cache is dropped.
-    pub async fn restart(self: &Arc<Self>) -> Result<(), AppError> {
-        let _init_guard = self.init_lock.lock().await;
-        self.start_and_initialize().await
-    }
-
-    pub async fn active_turns_count(&self) -> usize {
-        self.inner.lock().await.active_turns.len()
-    }
-
     /// Close and drop a session from this client's memory so the next resume
     /// re-reads fresh state from the shared conversations directory.
-    pub async fn evict_session(self: &Arc<Self>, session_id: &str) {
+    /// Returns `true` when the session is no longer open on this client.
+    pub async fn evict_session(self: &Arc<Self>, session_id: &str) -> bool {
+        let should_cancel = {
+            let inner = self.inner.lock().await;
+            inner.ready && inner.active_turns.contains_key(session_id)
+        };
+        if should_cancel {
+            self.cancel_session(session_id).await;
+        }
+        let lock = self.session_lock(session_id).await;
+        let _guard = lock.lock().await;
         let should_close = {
             let inner = self.inner.lock().await;
             inner.ready && inner.sessions.contains_key(session_id)
         };
         if !should_close {
-            return;
+            let mut inner = self.inner.lock().await;
+            inner.sessions.remove(session_id);
+            inner.active_turns.remove(session_id);
+            return true;
         }
-        let has_turn = self
-            .inner
-            .lock()
-            .await
-            .active_turns
-            .contains_key(session_id);
-        if has_turn {
-            self.cancel_session(session_id).await;
-        }
-        let _ = self
+        let closed_ok = match self
             .send_request("session/close", json!({"sessionId": session_id}), 10_000, false)
-            .await;
+            .await
+        {
+            Ok(_) => true,
+            Err(e) if is_method_not_found(e.code, &e.message) => {
+                tracing::warn!(
+                    "[acp:{}] session/close unsupported during eviction of {session_id}: {}",
+                    self.cfg.label,
+                    e.message
+                );
+                true
+            }
+            Err(e) => {
+                tracing::error!(
+                    "[acp:{}] session/close failed during eviction of {session_id}: {}",
+                    self.cfg.label,
+                    e.message
+                );
+                false
+            }
+        };
         let mut inner = self.inner.lock().await;
-        inner.sessions.remove(session_id);
-        inner.active_turns.remove(session_id);
+        if closed_ok || !inner.ready {
+            inner.sessions.remove(session_id);
+            inner.active_turns.remove(session_id);
+            true
+        } else {
+            false
+        }
     }
 
     pub async fn close_session(self: &Arc<Self>, session_id: &str) {
-        let lock = self.session_lock(session_id).await;
-        let _guard = lock.lock().await;
-        let has_turn = self
-            .inner
-            .lock()
-            .await
-            .active_turns
-            .contains_key(session_id);
+        let has_turn = {
+            let inner = self.inner.lock().await;
+            inner.active_turns.contains_key(session_id)
+        };
         if has_turn {
             self.cancel_session(session_id).await;
         }
+        let lock = self.session_lock(session_id).await;
+        let _guard = lock.lock().await;
         let is_ready = self.inner.lock().await.ready;
         if is_ready {
             if let Err(e) = self
@@ -1279,16 +1301,17 @@ impl AcpClient {
         let resolved_cwd = resolve_workspace_cwd(&self.cfg.workspace_root, cwd.as_deref())?;
         let effective_timeout = timeout_ms.filter(|&t| t > 0).unwrap_or(self.cfg.timeout_ms);
 
-        let (mut session, _guard_lock) = if let Some(ref sid) = session_id {
+        let (mut session, _guard) = if let Some(ref sid) = session_id {
             let lock = self.session_lock(sid).await;
+            let guard = lock.lock_owned().await;
             let s = self.ensure_session(Some(sid), &resolved_cwd).await?;
-            (s, lock)
+            (s, guard)
         } else {
             let s = self.create_session(&resolved_cwd).await?;
             let lock = self.session_lock(&s.id).await;
-            (s, lock)
+            let guard = lock.lock_owned().await;
+            (s, guard)
         };
-        let _guard = _guard_lock.lock().await;
 
         self.apply_config_options(
             &mut session,

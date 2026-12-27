@@ -207,7 +207,6 @@ pub struct PoolManager {
     default_profile: Mutex<Option<String>>,
     session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     last_profile_by_session: Mutex<HashMap<String, String>>,
-    touched_profiles_by_session: Mutex<HashMap<String, HashSet<String>>>,
 }
 
 impl PoolManager {
@@ -238,7 +237,6 @@ impl PoolManager {
             default_profile: Mutex::new(None),
             session_locks: Mutex::new(HashMap::new()),
             last_profile_by_session: Mutex::new(HashMap::new()),
-            touched_profiles_by_session: Mutex::new(HashMap::new()),
         })
     }
 
@@ -462,6 +460,7 @@ impl PoolManager {
             "ok": true,
             "mode": "pool",
             "sharedSessions": self.shared_sessions,
+            "processPerSession": self.base_cfg.process_per_session,
             "acpReady": online > 0 && (default_ready || default_name.is_none() || online > 0),
             "defaultProfile": default_name,
             "onlineProfiles": online,
@@ -585,26 +584,13 @@ impl PoolManager {
                         tracing::info!(
                             "[pool] Session {sid} handing off from {prev_name} -> {prof_name}"
                         );
-                        pc.evict_session(sid).await;
-                    }
-                    // If the target profile previously cached this session in memory
-                    // (e.g. A -> B -> A), restart its idle subprocess so it re-reads the
-                    // fresh SQLite WAL from the shared conversations directory.
-                    let target_was_stale = self
-                        .touched_profiles_by_session
-                        .lock()
-                        .await
-                        .get(sid)
-                        .map(|set| set.contains(&prof_name))
-                        .unwrap_or(false);
-                    if target_was_stale && client.active_turns_count().await == 0 {
-                        tracing::info!(
-                            "[pool] Refreshing {prof_name} subprocess to load latest shared session {sid}"
-                        );
-                        let _ = client.restart().await;
-                        let mut touched = self.touched_profiles_by_session.lock().await;
-                        for set in touched.values_mut() {
-                            set.remove(&prof_name);
+                        if !pc.evict_session(sid).await {
+                            return Err(AppError::new(
+                                502,
+                                format!(
+                                    "Failed to close session \"{sid}\" on profile \"{prev_name}\" before handing off to \"{prof_name}\""
+                                ),
+                            ));
                         }
                     }
                 }
@@ -629,12 +615,6 @@ impl PoolManager {
                 .lock()
                 .await
                 .insert(out_sid.to_string(), prof_name.clone());
-            self.touched_profiles_by_session
-                .lock()
-                .await
-                .entry(out_sid.to_string())
-                .or_default()
-                .insert(prof_name.clone());
         }
         if let Some(obj) = res.as_object_mut() {
             obj.insert("profile".to_string(), json!(prof_name));
@@ -673,11 +653,19 @@ impl PoolManager {
     }
 
     pub async fn close_session(&self, session_id: &str, profile: Option<&str>) {
+        // Cancel any active turn first (without blocking on session_lock) so DELETE can abort promptly.
+        let _ = self.cancel_session(session_id, profile).await;
+        let lock = self.session_lock(session_id).await;
+        let _guard = lock.lock().await;
+
         if let Some(p) = profile.filter(|s| !s.trim().is_empty()) {
             if let Ok((_, client)) = self.resolve_client(Some(p)).await {
                 client.close_session(session_id).await;
             }
-            self.last_profile_by_session.lock().await.remove(session_id);
+            let mut last = self.last_profile_by_session.lock().await;
+            if last.get(session_id).map(String::as_str) == Some(p.trim()) {
+                last.remove(session_id);
+            }
             return;
         }
         if let Some(ref c) = self.single_client {
@@ -695,7 +683,6 @@ impl PoolManager {
             c.evict_session(session_id).await;
         }
         self.last_profile_by_session.lock().await.remove(session_id);
-        self.touched_profiles_by_session.lock().await.remove(session_id);
     }
 
     pub async fn shutdown(&self) {

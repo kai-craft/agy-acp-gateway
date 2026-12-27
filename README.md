@@ -15,7 +15,7 @@ Lightweight **Rust** HTTP/SSE gateway wrapping a persistent `agy acp` (Antigravi
   - `DELETE /sessions/{id}` — close a session
 - **Multi-profile shared-session pool (optional)**:
   - Set `PROFILES_DIR` to keep multiple Google/AGY accounts online simultaneously with isolated per-profile tokens and `conversation_summaries.db`, while sharing `conversations/`, `brain/`, `annotations/`, `settings.json`, `scratch/`, and `GEMINI.md` via symlinks.
-  - A global per-`sessionId` mutex serializes cross-account access and automatically evicts stale in-memory session state on handoff so you can relay the same `sessionId` across profiles (e.g. `A -> B -> A`) without restarting.
+  - A global per-`sessionId` mutex serializes cross-account access and enables `agy acp --process-per-session` by default in shared-session pool mode (`PROCESS_PER_SESSION=true`), so closing a session on handoff tears down only that session's isolated worker process. You can relay the same `sessionId` across profiles (e.g. `A -> B -> A`) with fresh disk state and without restarting the profile subprocess or disturbing other concurrent sessions on the same profile. (Close idle sessions via `DELETE /sessions/{id}` to release their worker processes.)
   - No automatic account switching — explicitly pick `"profile": "<name>"` or omit it to use the default profile (`.current`).
 - **Security**: constant-time Bearer token check, workspace `cwd` canonicalization against path traversal, configurable permission policy (`reject` / `allow`), 5 MiB request body limit.
 - **Built-in healthcheck**: `/usr/local/bin/agy-acp-gateway --healthcheck`.
@@ -46,3 +46,4 @@ docker compose up -d --build
 | `DEFAULT_PROFILE` | `.current` | Default profile name when `profile` is omitted |
 | `PREWARM_ALL` | `true` | Pre-warm all pool profiles with valid tokens on startup |
 | `SHARED_SESSIONS` | `true` | Share `conversations/`/`brain/`/`annotations/`/`scratch/` across profiles (`false` for isolated per-profile sessions, returning HTTP 409 on cross-profile reuse) |
+| `PROCESS_PER_SESSION` | `true` in shared-session pool mode | Pass `--process-per-session` to `agy acp` so each session runs in an isolated worker process; prevents stale cache on `A -> B -> A` handoff without restarting the profile subprocess |
