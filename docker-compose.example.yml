@@ -27,6 +27,9 @@ services:
       # PREWARM_ALL: "true"
       # SHARED_SESSIONS: "true"  # set "false" for isolated per-profile conversations
       # PROCESS_PER_SESSION: "true"  # defaults to true in shared-session pool mode
+      # GATEWAY_MINIMAL_CONFIG: "true"  # isolate from host interactive MCP/skills/swarm to shrink base tokens
+      # STICKY_SESSION_TTL_SECS: "300"  # idle TTL for X-Session-Key sticky sessions
+      # STICKY_SESSION_MAX: "16"  # max concurrent sticky sessions (LRU evicted)
     volumes:
       - ~/.gemini:/home/node/.gemini
       # - ~/.agy-profiles:/home/node/.agy-profiles:ro

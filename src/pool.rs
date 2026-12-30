@@ -1,13 +1,24 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use futures_util::future::join_all;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 use crate::acp::{AcpClient, AppError, Config};
+
+#[derive(Debug, Clone)]
+pub struct StickySession {
+    pub session_id: String,
+    pub profile: String,
+    pub model_value: String,
+    pub effort: Option<String>,
+    pub system_hash: u64,
+    pub turn_hashes: Vec<u64>,
+    pub last_used: Instant,
+}
 
 #[derive(Debug, Clone)]
 pub struct ExposedModel {
@@ -87,12 +98,43 @@ fn ensure_symlink(link_path: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn write_minimal_gateway_config(pool_gemini: &Path, pool_agy: &Path) {
+    // Remove symlinks to host interactive config/rules/settings without touching symlink targets
+    for p in [
+        pool_gemini.join("GEMINI.md"),
+        pool_gemini.join("config"),
+        pool_agy.join("settings.json"),
+    ] {
+        if let Ok(meta) = std::fs::symlink_metadata(&p) {
+            if meta.file_type().is_symlink() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    // Remove any real GEMINI.md inside pool home so only WORKSPACE_ROOT/GEMINI.md applies
+    let gemini_md = pool_gemini.join("GEMINI.md");
+    if gemini_md.is_file() {
+        let _ = std::fs::remove_file(&gemini_md);
+    }
+
+    let cfg_dir = pool_gemini.join("config");
+    let _ = std::fs::create_dir_all(cfg_dir.join("skills"));
+    let _ = std::fs::create_dir_all(cfg_dir.join("plugins"));
+    let _ = std::fs::write(
+        cfg_dir.join("config.json"),
+        "{\"plugins\":{\"swarm\":{\"enabled\":false}}}\n",
+    );
+    let _ = std::fs::write(cfg_dir.join("mcp_config.json"), "{\"mcpServers\":{}}\n");
+    let _ = std::fs::write(pool_agy.join("settings.json"), "{}\n");
+}
+
 fn sync_profile_home(
     profile_name: &str,
     profiles_dir: &Path,
     pool_root: &Path,
     shared_gemini_dir: &Path,
     shared_sessions: bool,
+    minimal_config: bool,
 ) -> Result<(PathBuf, bool, bool), String> {
     let src_dir = profiles_dir.join(profile_name);
     let home_dir = pool_root.join(profile_name);
@@ -166,12 +208,16 @@ fn sync_profile_home(
         let _ = std::fs::copy(&inst_src, &inst_dst);
     }
 
-    // Always share rules/config/settings; share session directories only when shared_sessions=true
-    for item in SHARED_GEMINI_ITEMS {
-        let _ = ensure_symlink(&pool_gemini.join(item), &shared_gemini_dir.join(item));
-    }
-    for item in SHARED_SETTINGS_ITEMS {
-        let _ = ensure_symlink(&pool_agy.join(item), &shared_agy.join(item));
+    // Share host rules/config/settings unless minimal_config=true (strips interactive MCP/skills/plugins)
+    if minimal_config {
+        write_minimal_gateway_config(&pool_gemini, &pool_agy);
+    } else {
+        for item in SHARED_GEMINI_ITEMS {
+            let _ = ensure_symlink(&pool_gemini.join(item), &shared_gemini_dir.join(item));
+        }
+        for item in SHARED_SETTINGS_ITEMS {
+            let _ = ensure_symlink(&pool_agy.join(item), &shared_agy.join(item));
+        }
     }
     for item in SHARED_SESSION_ITEMS {
         let link_path = pool_agy.join(item);
@@ -217,14 +263,20 @@ pub struct PoolManager {
     pub explicit_default: Option<String>,
     pub prewarm_all: bool,
     pub shared_sessions: bool,
+    pub minimal_config: bool,
+    pub sticky_ttl: Duration,
+    pub sticky_max: usize,
     single_client: Option<Arc<AcpClient>>,
     clients: Mutex<HashMap<String, (Arc<AcpClient>, bool)>>, // name -> (client, has_token)
     default_profile: Mutex<Option<String>>,
     session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     last_profile_by_session: Mutex<HashMap<String, String>>,
+    sticky_sessions: Mutex<HashMap<String, StickySession>>,
+    sticky_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl PoolManager {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         base_cfg: Config,
         profiles_dir: Option<PathBuf>,
@@ -233,6 +285,9 @@ impl PoolManager {
         explicit_default: Option<String>,
         prewarm_all: bool,
         shared_sessions: bool,
+        minimal_config: bool,
+        sticky_ttl_secs: u64,
+        sticky_max: usize,
     ) -> Arc<Self> {
         let single_client = if profiles_dir.is_none() {
             Some(AcpClient::new(base_cfg.clone()))
@@ -247,11 +302,16 @@ impl PoolManager {
             explicit_default,
             prewarm_all,
             shared_sessions,
+            minimal_config,
+            sticky_ttl: Duration::from_secs(sticky_ttl_secs.max(30)),
+            sticky_max: sticky_max.max(1),
             single_client,
             clients: Mutex::new(HashMap::new()),
             default_profile: Mutex::new(None),
             session_locks: Mutex::new(HashMap::new()),
             last_profile_by_session: Mutex::new(HashMap::new()),
+            sticky_sessions: Mutex::new(HashMap::new()),
+            sticky_locks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -305,6 +365,7 @@ impl PoolManager {
                 &self.pool_root,
                 &self.shared_gemini_dir,
                 self.shared_sessions,
+                self.minimal_config,
             ) {
                 Ok((home_dir, has_token, auth_updated)) => {
                     prepared.push((name.clone(), home_dir, has_token, auth_updated))
@@ -504,16 +565,19 @@ impl PoolManager {
                 }
             }
         }
+        let sticky_count = self.sticky_sessions.lock().await.len();
         let mut out = json!({
             "ok": true,
             "mode": "pool",
             "sharedSessions": self.shared_sessions,
+            "minimalConfig": self.minimal_config,
             "processPerSession": self.base_cfg.process_per_session,
             "acpReady": online > 0 && (default_ready || default_name.is_none() || online > 0),
             "defaultProfile": default_name,
             "onlineProfiles": online,
             "totalProfiles": total,
             "activeSessions": total_sessions,
+            "stickySessions": sticky_count,
         });
         if let Some(info) = agent_info {
             out.as_object_mut()
@@ -715,6 +779,85 @@ impl PoolManager {
         Ok((None, stripped.to_string(), canonical))
     }
 
+    pub async fn sticky_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut map = self.sticky_locks.lock().await;
+        map.entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub async fn get_sticky(&self, key: &str) -> Option<StickySession> {
+        self.sticky_sessions.lock().await.get(key).cloned()
+    }
+
+    pub async fn put_sticky(&self, key: String, entry: StickySession) {
+        let evicted = {
+            let mut map = self.sticky_sessions.lock().await;
+            map.insert(key, entry);
+            let mut to_evict = Vec::new();
+            while map.len() > self.sticky_max {
+                if let Some((oldest_key, _)) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, v)| (k.clone(), v.last_used))
+                {
+                    if let Some(old) = map.remove(&oldest_key) {
+                        to_evict.push((oldest_key, old));
+                    }
+                } else {
+                    break;
+                }
+            }
+            to_evict
+        };
+        for (evicted_key, old) in evicted {
+            tracing::info!(
+                "[sticky] Evicting LRU sticky session key={} (sid={}, profile={})",
+                evicted_key,
+                old.session_id,
+                old.profile
+            );
+            self.close_session(&old.session_id, Some(&old.profile)).await;
+            self.sticky_locks.lock().await.remove(&evicted_key);
+        }
+    }
+
+    pub async fn evict_sticky(&self, key: &str) {
+        let removed = self.sticky_sessions.lock().await.remove(key);
+        if let Some(old) = removed {
+            self.close_session(&old.session_id, Some(&old.profile)).await;
+        }
+    }
+
+    pub async fn reap_idle_sticky_sessions(&self) {
+        let expired: Vec<(String, StickySession)> = {
+            let mut map = self.sticky_sessions.lock().await;
+            let stale_keys: Vec<String> = map
+                .iter()
+                .filter(|(_, v)| v.last_used.elapsed() >= self.sticky_ttl)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut out = Vec::new();
+            for k in stale_keys {
+                if let Some(v) = map.remove(&k) {
+                    out.push((k, v));
+                }
+            }
+            out
+        };
+        for (k, entry) in expired {
+            tracing::info!(
+                "[sticky] Reaping idle sticky session key={} (sid={}, profile={}, idle={}s)",
+                k,
+                entry.session_id,
+                entry.profile,
+                entry.last_used.elapsed().as_secs()
+            );
+            self.close_session(&entry.session_id, Some(&entry.profile)).await;
+            self.sticky_locks.lock().await.remove(&k);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn ask_compat(
         &self,
@@ -722,6 +865,8 @@ impl PoolManager {
         profile: Option<String>,
         model: String,
         effort: Option<String>,
+        existing_session_id: Option<String>,
+        auto_close: bool,
         timeout_ms: Option<u64>,
         emit: Option<mpsc::UnboundedSender<(String, Value)>>,
         session_tx: Option<oneshot::Sender<String>>,
@@ -730,14 +875,14 @@ impl PoolManager {
         let mut res = client
             .ask_blocks(
                 prompt_blocks,
-                None,
+                existing_session_id,
                 None,
                 Some(model),
                 effort,
                 None,
                 timeout_ms,
                 emit,
-                true,
+                auto_close,
                 true,
                 session_tx,
             )
@@ -746,6 +891,11 @@ impl PoolManager {
             obj.insert("profile".to_string(), json!(prof_name));
         }
         Ok(res)
+    }
+
+    pub async fn resolved_profile_name(&self, profile: Option<&str>) -> Result<String, AppError> {
+        let (name, _) = self.resolve_client(profile).await?;
+        Ok(name)
     }
 
     pub async fn ask(
@@ -905,6 +1055,8 @@ impl PoolManager {
     }
 
     pub async fn shutdown(&self) {
+        self.sticky_sessions.lock().await.clear();
+        self.sticky_locks.lock().await.clear();
         if let Some(ref c) = self.single_client {
             c.shutdown().await;
             return;

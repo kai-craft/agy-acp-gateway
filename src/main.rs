@@ -397,6 +397,17 @@ async fn main() {
     let shared_sessions = std::env::var("SHARED_SESSIONS")
         .map(|v| !matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "no"))
         .unwrap_or(true);
+    let minimal_config = std::env::var("GATEWAY_MINIMAL_CONFIG")
+        .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let sticky_ttl_secs: u64 = std::env::var("STICKY_SESSION_TTL_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(300);
+    let sticky_max: usize = std::env::var("STICKY_SESSION_MAX")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(16);
     let extra_args = parse_args(&std::env::var("AGY_ACP_EXTRA_ARGS").unwrap_or_default());
     let has_extra_pps = extra_args.iter().any(|a| a == "--process-per-session");
     let default_pps = profiles_dir.is_some() && shared_sessions;
@@ -449,6 +460,9 @@ async fn main() {
         explicit_default,
         prewarm_all,
         shared_sessions,
+        minimal_config,
+        sticky_ttl_secs,
+        sticky_max,
     );
     let bind_addr = format!("{}:{}", base_cfg.host, base_cfg.port);
 
@@ -480,10 +494,13 @@ async fn main() {
         .await
         .expect("Failed to bind listener");
     tracing::info!(
-        "[gateway] Listening on http://{bind_addr} (mode={}, sharedSessions={}, processPerSession={}, workspace={}, policy={})",
+        "[gateway] Listening on http://{bind_addr} (mode={}, sharedSessions={}, minimalConfig={}, processPerSession={}, stickyTtl={}s, stickyMax={}, workspace={}, policy={})",
         if pool.is_pool_mode() { "pool" } else { "single" },
         shared_sessions,
+        minimal_config,
         process_per_session,
+        sticky_ttl_secs,
+        sticky_max,
         workspace_root.display(),
         policy
     );
@@ -491,6 +508,16 @@ async fn main() {
     let pool_warm = pool.clone();
     tokio::spawn(async move {
         pool_warm.prewarm().await;
+    });
+
+    let pool_reaper = pool.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            pool_reaper.reap_idle_sticky_sessions().await;
+        }
     });
 
     let pool_down = pool.clone();

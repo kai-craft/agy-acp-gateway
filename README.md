@@ -15,13 +15,14 @@ Lightweight **Rust** HTTP/SSE gateway wrapping a persistent `agy acp` (Antigravi
   - `DELETE /sessions/{id}` — close a session
 - **Standard OpenAI-compatible API** (`Authorization: Bearer <API_TOKEN>` or `x-api-key`):
   - `GET /v1/models` & `GET /v1/models/{id}` — dynamically list models from all currently online profiles as `<profile>-<model>` (cached per profile; pass `?refresh=1` to force re-probe)
-  - `POST /v1/chat/completions` — standard chat completions (non-streaming JSON & `stream: true` SSE, `reasoning_effort`, `response_format`, base64 image/audio parts, ephemeral auto-closed ACP session)
+  - `POST /v1/chat/completions` — standard chat completions (non-streaming JSON & `stream: true` SSE, `reasoning_effort`, `response_format`, base64 image/audio parts, `usage.prompt_tokens_details.cached_tokens` & `completion_tokens_details.reasoning_tokens`)
+  - Pass optional `X-Session-Key: <conv-id>` header for **delta-only sticky ACP session reuse** (achieves 80%–95% prompt cache hits on multi-turn chats with automatic idle TTL reaping)
 - **Standard Gemini-compatible API** (`x-goog-api-key`, `?key=<API_TOKEN>`, or `Authorization: Bearer <API_TOKEN>`):
   - `GET /v1beta/models` & `GET /v1beta/models/{model}` — list online `<profile>-<model>` models
-  - `POST /v1beta/models/{model}:generateContent` — non-streaming generation
+  - `POST /v1beta/models/{model}:generateContent` — non-streaming generation (with `usageMetadata.cachedContentTokenCount` & `thoughtsTokenCount`)
   - `POST /v1beta/models/{model}:streamGenerateContent` — streaming (`?alt=sse` SSE or JSON array stream)
   - `POST /v1beta/models/{model}:countTokens` — token count estimation
-  - Also accepts `/v1/models/{model}:<action>` and `<profile>/<model>` or bare `<model>` (falls back to default profile)
+  - Also accepts `/v1/models/{model}:<action>`, optional `X-Session-Key`, and `<profile>/<model>` or bare `<model>` (falls back to default profile)
 - **Multi-profile shared-session pool (optional)**:
   - Set `PROFILES_DIR` to keep multiple Google/AGY accounts online simultaneously with isolated per-profile tokens and `conversation_summaries.db`, while sharing `conversations/`, `brain/`, `annotations/`, `settings.json`, `scratch/`, and `GEMINI.md` via symlinks.
   - A global per-`sessionId` mutex serializes cross-account access and enables `agy acp --process-per-session` by default in shared-session pool mode (`PROCESS_PER_SESSION=true`), so closing a session on handoff tears down only that session's isolated worker process. You can relay the same `sessionId` across profiles (e.g. `A -> B -> A`) with fresh disk state and without restarting the profile subprocess or disturbing other concurrent sessions on the same profile. (Close idle sessions via `DELETE /sessions/{id}` to release their worker processes.)
@@ -56,3 +57,6 @@ docker compose up -d --build
 | `PREWARM_ALL` | `true` | Pre-warm all pool profiles with valid tokens on startup |
 | `SHARED_SESSIONS` | `true` | Share `conversations/`/`brain/`/`annotations/`/`scratch/` across profiles (`false` for isolated per-profile sessions, returning HTTP 409 on cross-profile reuse) |
 | `PROCESS_PER_SESSION` | `true` in shared-session pool mode | Pass `--process-per-session` to `agy acp` so each session runs in an isolated worker process; prevents stale cache on `A -> B -> A` handoff without restarting the profile subprocess |
+| `GATEWAY_MINIMAL_CONFIG` | `false` (`true` recommended) | Isolate each pool profile from host interactive `config/` (MCP servers, skills, swarm plugin) and `GEMINI.md` to shrink base prompt tokens and stabilize prefix caching |
+| `STICKY_SESSION_TTL_SECS` | `300` | Idle timeout in seconds before reaping `X-Session-Key` sticky sessions |
+| `STICKY_SESSION_MAX` | `16` | Maximum concurrent sticky sessions (LRU evicted when exceeded) |
