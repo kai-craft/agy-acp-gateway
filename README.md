@@ -13,6 +13,15 @@ Lightweight **Rust** HTTP/SSE gateway wrapping a persistent `agy acp` (Antigravi
   - `POST /ask` — run a prompt (optional `profile`, non-streaming JSON or `stream: true` SSE with disconnect cancellation)
   - `POST /sessions/{id}/cancel` — cancel an active turn
   - `DELETE /sessions/{id}` — close a session
+- **Standard OpenAI-compatible API** (`Authorization: Bearer <API_TOKEN>` or `x-api-key`):
+  - `GET /v1/models` & `GET /v1/models/{id}` — dynamically list models from all currently online profiles as `<profile>-<model>` (cached per profile; pass `?refresh=1` to force re-probe)
+  - `POST /v1/chat/completions` — standard chat completions (non-streaming JSON & `stream: true` SSE, `reasoning_effort`, `response_format`, base64 image/audio parts, ephemeral auto-closed ACP session)
+- **Standard Gemini-compatible API** (`x-goog-api-key`, `?key=<API_TOKEN>`, or `Authorization: Bearer <API_TOKEN>`):
+  - `GET /v1beta/models` & `GET /v1beta/models/{model}` — list online `<profile>-<model>` models
+  - `POST /v1beta/models/{model}:generateContent` — non-streaming generation
+  - `POST /v1beta/models/{model}:streamGenerateContent` — streaming (`?alt=sse` SSE or JSON array stream)
+  - `POST /v1beta/models/{model}:countTokens` — token count estimation
+  - Also accepts `/v1/models/{model}:<action>` and `<profile>/<model>` or bare `<model>` (falls back to default profile)
 - **Multi-profile shared-session pool (optional)**:
   - Set `PROFILES_DIR` to keep multiple Google/AGY accounts online simultaneously with isolated per-profile tokens and `conversation_summaries.db`, while sharing `conversations/`, `brain/`, `annotations/`, `settings.json`, `scratch/`, and `GEMINI.md` via symlinks.
   - A global per-`sessionId` mutex serializes cross-account access and enables `agy acp --process-per-session` by default in shared-session pool mode (`PROCESS_PER_SESSION=true`), so closing a session on handoff tears down only that session's isolated worker process. You can relay the same `sessionId` across profiles (e.g. `A -> B -> A`) with fresh disk state and without restarting the profile subprocess or disturbing other concurrent sessions on the same profile. (Close idle sessions via `DELETE /sessions/{id}` to release their worker processes.)

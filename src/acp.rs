@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 
 const INIT_TIMEOUT_MS: u64 = 30_000;
 const RPC_TIMEOUT_MS: u64 = 60_000;
+const OPTIONS_CACHE_TTL_MS: u64 = 10 * 60 * 1000;
 
 #[derive(Debug, Clone)]
 pub struct AppError {
@@ -324,6 +325,7 @@ struct AcpInner {
     pending: HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>,
     sessions: HashMap<String, SessionState>,
     active_turns: HashMap<String, TurnContext>,
+    options_cache: Option<(u64, Value)>,
     gen: u64,
 }
 
@@ -332,6 +334,7 @@ pub struct AcpClient {
     next_id: AtomicU64,
     shutting_down: AtomicBool,
     init_lock: Mutex<()>,
+    options_lock: Mutex<()>,
     session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     inner: Mutex<AcpInner>,
 }
@@ -343,6 +346,7 @@ impl AcpClient {
             next_id: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
             init_lock: Mutex::new(()),
+            options_lock: Mutex::new(()),
             session_locks: Mutex::new(HashMap::new()),
             inner: Mutex::new(AcpInner {
                 ready: false,
@@ -353,6 +357,7 @@ impl AcpClient {
                 pending: HashMap::new(),
                 sessions: HashMap::new(),
                 active_turns: HashMap::new(),
+                options_cache: None,
                 gen: 0,
             }),
         })
@@ -363,6 +368,19 @@ impl AcpClient {
         map.entry(session_id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    pub async fn is_ready(&self) -> bool {
+        let mut inner = self.inner.lock().await;
+        let alive = match inner.child.as_mut() {
+            Some(c) => matches!(c.try_wait(), Ok(None)),
+            None => false,
+        };
+        inner.ready && alive
+    }
+
+    pub async fn invalidate_options_cache(&self) {
+        self.inner.lock().await.options_cache = None;
     }
 
     pub async fn get_status(&self) -> Value {
@@ -462,6 +480,7 @@ impl AcpClient {
         }
         inner.sessions.clear();
         inner.active_turns.clear();
+        inner.options_cache = None;
         inner.agent_capabilities = None;
     }
 
@@ -908,7 +927,28 @@ impl AcpClient {
     }
 
     pub async fn get_options(self: &Arc<Self>) -> Result<Value, AppError> {
+        self.get_options_cached(true).await
+    }
+
+    pub async fn get_options_cached(self: &Arc<Self>, force_refresh: bool) -> Result<Value, AppError> {
         self.ensure_ready().await?;
+        if !force_refresh {
+            let inner = self.inner.lock().await;
+            if let Some((ts, ref cached)) = inner.options_cache {
+                if now_ms().saturating_sub(ts) < OPTIONS_CACHE_TTL_MS {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+        let _opt_guard = self.options_lock.lock().await;
+        if !force_refresh {
+            let inner = self.inner.lock().await;
+            if let Some((ts, ref cached)) = inner.options_cache {
+                if now_ms().saturating_sub(ts) < OPTIONS_CACHE_TTL_MS {
+                    return Ok(cached.clone());
+                }
+            }
+        }
         let cwd = self.cfg.workspace_root.to_string_lossy().to_string();
         match self
             .send_request("session/options", json!({"cwd": cwd}), RPC_TIMEOUT_MS, false)
@@ -922,7 +962,9 @@ impl AcpClient {
                     .cloned()
                     .unwrap_or_default();
                 let modes = res.get("modes").cloned();
-                return Ok(normalize_options_response("session/options", cfg_opts, modes));
+                let normalized = normalize_options_response("session/options", cfg_opts, modes);
+                self.inner.lock().await.options_cache = Some((now_ms(), normalized.clone()));
+                return Ok(normalized);
             }
             Err(e) => {
                 if !is_method_not_found(e.code, &e.message) {
@@ -955,7 +997,9 @@ impl AcpClient {
                 .await;
             self.inner.lock().await.sessions.remove(&pid);
         }
-        Ok(normalize_options_response("session/new-probe", cfg_opts, modes))
+        let normalized = normalize_options_response("session/new-probe", cfg_opts, modes);
+        self.inner.lock().await.options_cache = Some((now_ms(), normalized.clone()));
+        Ok(normalized)
     }
 
     async fn create_session(self: &Arc<Self>, cwd: &Path) -> Result<SessionState, AppError> {
@@ -1065,6 +1109,7 @@ impl AcpClient {
         model: Option<&str>,
         effort: Option<&str>,
         mode: Option<&str>,
+        lenient_effort: bool,
     ) -> Result<(), AppError> {
         let updates = [
             ("model", model, "model"),
@@ -1078,6 +1123,13 @@ impl AcpClient {
             if let Some((idx, item)) = find_config_option_item(&session.config_options, kind) {
                 let (matched, available) = match_option_value(item, val);
                 let Some(hit) = matched else {
+                    if kind == "thought_level" && lenient_effort {
+                        tracing::debug!(
+                            "[acp:{}] Ignoring unsupported thought_level \"{val}\" in compat mode",
+                            self.cfg.label
+                        );
+                        continue;
+                    }
                     let avail: Vec<Value> = available
                         .iter()
                         .map(|o| {
@@ -1188,6 +1240,9 @@ impl AcpClient {
                     s.modes = session.modes.clone();
                 }
             } else {
+                if kind == "thought_level" && lenient_effort {
+                    continue;
+                }
                 return Err(AppError::new(
                     400,
                     format!("ACP session does not expose config option for \"{param_name}\""),
@@ -1284,6 +1339,8 @@ impl AcpClient {
         let mut inner = self.inner.lock().await;
         inner.sessions.remove(session_id);
         inner.active_turns.remove(session_id);
+        drop(inner);
+        self.session_locks.lock().await.remove(session_id);
     }
 
     pub async fn ask(
@@ -1296,6 +1353,37 @@ impl AcpClient {
         mode: Option<String>,
         timeout_ms: Option<u64>,
         emit: Option<mpsc::UnboundedSender<(String, Value)>>,
+    ) -> Result<Value, AppError> {
+        self.ask_blocks(
+            vec![json!({"type": "text", "text": prompt})],
+            session_id,
+            cwd,
+            model,
+            effort,
+            mode,
+            timeout_ms,
+            emit,
+            false,
+            false,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ask_blocks(
+        self: &Arc<Self>,
+        prompt_blocks: Vec<Value>,
+        session_id: Option<String>,
+        cwd: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        mode: Option<String>,
+        timeout_ms: Option<u64>,
+        emit: Option<mpsc::UnboundedSender<(String, Value)>>,
+        auto_close: bool,
+        lenient_effort: bool,
+        session_tx: Option<oneshot::Sender<String>>,
     ) -> Result<Value, AppError> {
         self.ensure_ready().await?;
         let resolved_cwd = resolve_workspace_cwd(&self.cfg.workspace_root, cwd.as_deref())?;
@@ -1313,15 +1401,27 @@ impl AcpClient {
             (s, guard)
         };
 
-        self.apply_config_options(
-            &mut session,
-            model.as_deref(),
-            effort.as_deref(),
-            mode.as_deref(),
-        )
-        .await?;
-
         let sid = session.id.clone();
+        if let Some(tx) = session_tx {
+            let _ = tx.send(sid.clone());
+        }
+
+        if let Err(e) = self
+            .apply_config_options(
+                &mut session,
+                model.as_deref(),
+                effort.as_deref(),
+                mode.as_deref(),
+                lenient_effort,
+            )
+            .await
+        {
+            if auto_close {
+                self.close_session_unlocked(&sid).await;
+            }
+            return Err(e);
+        }
+
         self.inner.lock().await.active_turns.insert(
             sid.clone(),
             TurnContext {
@@ -1361,7 +1461,7 @@ impl AcpClient {
                 "session/prompt",
                 json!({
                     "sessionId": sid,
-                    "prompt": [{"type": "text", "text": prompt}],
+                    "prompt": prompt_blocks,
                 }),
                 rpc_timeout,
                 false,
@@ -1377,7 +1477,7 @@ impl AcpClient {
             None => (String::new(), String::new(), Vec::new(), false),
         };
 
-        match prompt_res {
+        let result = match prompt_res {
             Ok(res) => {
                 if let Some(s) = self.inner.lock().await.sessions.get_mut(&sid) {
                     s.last_used_at = now_ms();
@@ -1393,7 +1493,10 @@ impl AcpClient {
                     "toolCalls": tool_calls,
                     "stopReason": stop_reason,
                 });
-                if let Some(u) = res.get("usage") {
+                let usage = res
+                    .get("usage")
+                    .or_else(|| res.get("_meta").and_then(|m| m.get("usage")));
+                if let Some(u) = usage {
                     out.as_object_mut()
                         .unwrap()
                         .insert("usage".to_string(), u.clone());
@@ -1416,7 +1519,31 @@ impl AcpClient {
                     Err(e.into())
                 }
             }
+        };
+
+        if auto_close {
+            self.close_session_unlocked(&sid).await;
         }
+        result
+    }
+
+    async fn close_session_unlocked(self: &Arc<Self>, session_id: &str) {
+        let is_ready = self.inner.lock().await.ready;
+        if is_ready {
+            if let Err(e) = self
+                .send_request("session/close", json!({"sessionId": session_id}), 15_000, false)
+                .await
+            {
+                if !is_method_not_found(e.code, &e.message) {
+                    tracing::warn!("[acp:{}] session/close({session_id}) warning: {}", self.cfg.label, e.message);
+                }
+            }
+        }
+        let mut inner = self.inner.lock().await;
+        inner.sessions.remove(session_id);
+        inner.active_turns.remove(session_id);
+        drop(inner);
+        self.session_locks.lock().await.remove(session_id);
     }
 
     pub async fn shutdown(&self) {

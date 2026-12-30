@@ -1,4 +1,5 @@
 mod acp;
+mod compat;
 mod pool;
 
 use std::convert::Infallible;
@@ -23,7 +24,7 @@ use tokio_stream::StreamExt;
 use acp::{AppError, Config};
 use pool::PoolManager;
 
-const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 20 * 1024 * 1024;
 
 fn parse_args(s: &str) -> Vec<String> {
     let mut args = Vec::new();
@@ -459,6 +460,19 @@ async fn main() {
         .route("/ask", post(ask))
         .route("/sessions/{id}/cancel", post(cancel_session))
         .route("/sessions/{id}", delete(close_session))
+        // OpenAI-compatible endpoints
+        .route("/v1/models", get(compat::openai_list_models))
+        .route(
+            "/v1/models/{*id}",
+            get(compat::openai_get_model).post(compat::gemini_model_action),
+        )
+        .route("/v1/chat/completions", post(compat::openai_chat_completions))
+        // Gemini-compatible endpoints
+        .route("/v1beta/models", get(compat::gemini_list_models))
+        .route(
+            "/v1beta/models/{*model}",
+            get(compat::gemini_get_model).post(compat::gemini_model_action),
+        )
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(pool.clone());
 

@@ -29,6 +29,7 @@ USER node
 ENV HOME=/home/node
 ENV PATH="/home/node/.local/bin:${PATH}"
 
+ARG AGY_CACHE_BUST=1
 RUN curl -fsSL https://antigravity.google/cli/install.sh | bash \
     && agy --version
 

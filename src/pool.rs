@@ -1,12 +1,23 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
+use futures_util::future::join_all;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 
 use crate::acp::{AcpClient, AppError, Config};
+
+#[derive(Debug, Clone)]
+pub struct ExposedModel {
+    pub id: String,
+    pub profile: Option<String>,
+    pub model_value: String,
+    pub display_name: String,
+    pub description: Option<String>,
+    pub owned_by: String,
+}
 
 const AUTH_FILES: &[&str] = &[
     "antigravity-cli/antigravity-oauth-token-unified",
@@ -82,7 +93,7 @@ fn sync_profile_home(
     pool_root: &Path,
     shared_gemini_dir: &Path,
     shared_sessions: bool,
-) -> Result<(PathBuf, bool), String> {
+) -> Result<(PathBuf, bool, bool), String> {
     let src_dir = profiles_dir.join(profile_name);
     let home_dir = pool_root.join(profile_name);
     let pool_gemini = home_dir.join(".gemini");
@@ -110,6 +121,7 @@ fn sync_profile_home(
 
     // Copy auth token files only when missing or source is newer
     let mut has_token = false;
+    let mut auth_updated = false;
     for rel in AUTH_FILES {
         let src = src_dir.join(rel);
         let dst = pool_gemini.join(rel);
@@ -128,6 +140,9 @@ fn sync_profile_home(
                         dst.display()
                     )
                 })?;
+                if dst_exists {
+                    auth_updated = true;
+                }
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -175,7 +190,7 @@ fn sync_profile_home(
         }
     }
 
-    Ok((home_dir, has_token))
+    Ok((home_dir, has_token, auth_updated))
 }
 
 fn read_default_profile(profiles_dir: &Path, explicit: Option<&str>, available: &[String]) -> Option<String> {
@@ -291,20 +306,23 @@ impl PoolManager {
                 &self.shared_gemini_dir,
                 self.shared_sessions,
             ) {
-                Ok((home_dir, has_token)) => prepared.push((name.clone(), home_dir, has_token)),
+                Ok((home_dir, has_token, auth_updated)) => {
+                    prepared.push((name.clone(), home_dir, has_token, auth_updated))
+                }
                 Err(e) => {
                     tracing::error!("[pool] Failed to sync profile {name}: {e}");
                 }
             }
         }
 
-        let valid_names: Vec<String> = prepared.iter().map(|(n, _, _)| n.clone()).collect();
+        let valid_names: Vec<String> = prepared.iter().map(|(n, _, _, _)| n.clone()).collect();
         let new_default = read_default_profile(
             profiles_dir,
             self.explicit_default.as_deref(),
             &valid_names,
         );
 
+        let mut refreshed = Vec::new();
         let to_shutdown = {
             let mut map = self.clients.lock().await;
             let stale: Vec<String> = map
@@ -319,10 +337,22 @@ impl PoolManager {
                     removed.push(k);
                 }
             }
-            for (name, home_dir, has_token) in prepared {
-                if let Some((_, ht)) = map.get_mut(&name) {
-                    *ht = has_token;
-                    updated.push(name);
+            for (name, home_dir, has_token, auth_updated) in prepared {
+                if map.contains_key(&name) {
+                    if auth_updated {
+                        if let Some((old_client, _)) = map.remove(&name) {
+                            shutdown_list.push(old_client);
+                        }
+                        let mut pcfg = self.base_cfg.clone();
+                        pcfg.home_override = Some(home_dir);
+                        pcfg.label = name.clone();
+                        map.insert(name.clone(), (AcpClient::new(pcfg), has_token));
+                        refreshed.push(name);
+                    } else if let Some((existing_client, ht)) = map.get_mut(&name) {
+                        *ht = has_token;
+                        existing_client.invalidate_options_cache().await;
+                        updated.push(name);
+                    }
                 } else {
                     let mut pcfg = self.base_cfg.clone();
                     pcfg.home_override = Some(home_dir);
@@ -340,34 +370,29 @@ impl PoolManager {
 
         *self.default_profile.lock().await = new_default.clone();
         tracing::info!(
-            "[pool] Loaded {} profile(s) (default={:?}, added={:?}, removed={:?})",
+            "[pool] Loaded {} profile(s) (default={:?}, added={:?}, refreshed={:?}, removed={:?})",
             valid_names.len(),
             new_default,
             added,
+            refreshed,
             removed
         );
+
+        self.spawn_prewarm_unready().await;
+
         Ok(json!({
             "mode": "pool",
             "defaultProfile": new_default,
             "added": added,
+            "refreshed": refreshed,
             "removed": removed,
             "profiles": valid_names,
         }))
     }
 
-    pub async fn prewarm(&self) {
-        if let Some(ref c) = self.single_client {
-            if let Err(e) = c.ensure_ready().await {
-                tracing::error!("[acp] Initial startup failed (will retry on request): {}", e.message);
-            }
-            return;
-        }
-        if let Err(e) = self.reload_profiles().await {
-            tracing::error!("[pool] Initial profile scan failed: {}", e.message);
-            return;
-        }
+    async fn spawn_prewarm_unready(&self) {
         let default_name = self.default_profile.lock().await.clone();
-        let targets: Vec<(String, Arc<AcpClient>)> = {
+        let candidates: Vec<(String, Arc<AcpClient>)> = {
             let map = self.clients.lock().await;
             map.iter()
                 .filter(|(name, (_, has_token))| {
@@ -376,12 +401,35 @@ impl PoolManager {
                 .map(|(n, (c, _))| (n.clone(), c.clone()))
                 .collect()
         };
-        for (name, client) in targets {
+        for (name, client) in candidates {
+            if client.is_ready().await {
+                continue;
+            }
             tokio::spawn(async move {
                 if let Err(e) = client.ensure_ready().await {
                     tracing::error!("[pool:{name}] Prewarm failed (will retry on request): {}", e.message);
+                    return;
+                }
+                if let Err(e) = client.get_options_cached(false).await {
+                    tracing::warn!("[pool:{name}] Options cache warm-up failed: {}", e.message);
                 }
             });
+        }
+    }
+
+    pub async fn prewarm(&self) {
+        if let Some(ref c) = self.single_client {
+            if let Err(e) = c.ensure_ready().await {
+                tracing::error!("[acp] Initial startup failed (will retry on request): {}", e.message);
+                return;
+            }
+            if let Err(e) = c.get_options_cached(false).await {
+                tracing::warn!("[acp] Options cache warm-up failed: {}", e.message);
+            }
+            return;
+        }
+        if let Err(e) = self.reload_profiles().await {
+            tracing::error!("[pool] Initial profile scan failed: {}", e.message);
         }
     }
 
@@ -527,6 +575,177 @@ impl PoolManager {
             obj.insert("profile".to_string(), json!(name));
         }
         Ok(val)
+    }
+
+    /// List models across all currently online (`acpReady`) profiles, exposed as
+    /// `<profile>-<model>` in pool mode (or `<model>` in single mode).
+    pub async fn list_exposed_models(&self, force_refresh: bool) -> Vec<ExposedModel> {
+        let targets: Vec<(Option<String>, Arc<AcpClient>)> = if let Some(ref c) = self.single_client {
+            if c.is_ready().await {
+                vec![(None, c.clone())]
+            } else {
+                vec![]
+            }
+        } else {
+            let mut entries: Vec<(String, Arc<AcpClient>)> = {
+                let map = self.clients.lock().await;
+                map.iter()
+                    .map(|(n, (c, _))| (n.clone(), c.clone()))
+                    .collect()
+            };
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut online = Vec::new();
+            for (name, client) in entries {
+                if client.is_ready().await {
+                    online.push((Some(name), client));
+                }
+            }
+            online
+        };
+
+        let probes = targets.into_iter().map(|(prof, client)| async move {
+            let res = client.get_options_cached(force_refresh).await;
+            (prof, res)
+        });
+        let results = join_all(probes).await;
+
+        let mut models = Vec::new();
+        for (prof_opt, res) in results {
+            let Ok(opts_val) = res else {
+                if let Err(e) = res {
+                    tracing::warn!(
+                        "[pool] Failed to probe models for {:?}: {}",
+                        prof_opt,
+                        e.message
+                    );
+                }
+                continue;
+            };
+            let Some(arr) = opts_val
+                .get("models")
+                .and_then(|m| m.get("options"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for item in arr {
+                let Some(val) = item.get("value").and_then(Value::as_str).filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(val);
+                let desc = item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                match prof_opt {
+                    Some(ref p) => models.push(ExposedModel {
+                        id: format!("{p}-{val}"),
+                        profile: Some(p.clone()),
+                        model_value: val.to_string(),
+                        display_name: format!("{p} / {name}"),
+                        description: desc,
+                        owned_by: p.clone(),
+                    }),
+                    None => models.push(ExposedModel {
+                        id: val.to_string(),
+                        profile: None,
+                        model_value: val.to_string(),
+                        display_name: name.to_string(),
+                        description: desc,
+                        owned_by: "agy".to_string(),
+                    }),
+                }
+            }
+        }
+        models
+    }
+
+    /// Parse a compat model ID (e.g. `agy2-gemini-4-neon`, `agy2/gemini-4-neon`,
+    /// `models/agy2-gemini-4-neon`, or bare `gemini-helium` for default profile)
+    /// into `(profile_override, underlying_model_id, canonical_model_id)`.
+    pub async fn resolve_compat_model(
+        &self,
+        raw_model: &str,
+    ) -> Result<(Option<String>, String, String), AppError> {
+        let trimmed = raw_model.trim();
+        let stripped = trimmed
+            .strip_prefix("models/")
+            .or_else(|| trimmed.strip_prefix("MODELS/"))
+            .unwrap_or(trimmed)
+            .trim();
+        if stripped.is_empty() {
+            return Err(AppError::new(400, "model must be a non-empty string"));
+        }
+        if self.single_client.is_some() {
+            return Ok((None, stripped.to_string(), stripped.to_string()));
+        }
+
+        let mut profile_names: Vec<String> = {
+            let map = self.clients.lock().await;
+            map.keys().cloned().collect()
+        };
+        // Longest profile name first so `agy10` matches before `agy1`
+        profile_names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+        for p in &profile_names {
+            for sep in ['-', '/', ':'] {
+                if let Some(rest) = stripped
+                    .strip_prefix(p.as_str())
+                    .and_then(|s| s.strip_prefix(sep))
+                {
+                    let rest = rest.trim();
+                    if !rest.is_empty() {
+                        return Ok((Some(p.clone()), rest.to_string(), format!("{p}-{rest}")));
+                    }
+                }
+            }
+        }
+
+        // Bare model name -> use default profile
+        let default_name = self.default_profile.lock().await.clone();
+        let canonical = match default_name {
+            Some(ref d) => format!("{d}-{stripped}"),
+            None => stripped.to_string(),
+        };
+        Ok((None, stripped.to_string(), canonical))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ask_compat(
+        &self,
+        prompt_blocks: Vec<Value>,
+        profile: Option<String>,
+        model: String,
+        effort: Option<String>,
+        timeout_ms: Option<u64>,
+        emit: Option<mpsc::UnboundedSender<(String, Value)>>,
+        session_tx: Option<oneshot::Sender<String>>,
+    ) -> Result<Value, AppError> {
+        let (prof_name, client) = self.resolve_client(profile.as_deref()).await?;
+        let mut res = client
+            .ask_blocks(
+                prompt_blocks,
+                None,
+                None,
+                Some(model),
+                effort,
+                None,
+                timeout_ms,
+                emit,
+                true,
+                true,
+                session_tx,
+            )
+            .await?;
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("profile".to_string(), json!(prof_name));
+        }
+        Ok(res)
     }
 
     pub async fn ask(
